@@ -52,14 +52,50 @@ class InMemoryStore(RunStore):
             self._receipts[f"{run_id}:{receipt_id}"] = body
 
 
+class RedisUrlStore(RunStore):
+    """Persistent store using a standard Redis connection string.
+    Set REDIS_URL in your Vercel project env vars, e.g.:
+        rediss://default:<password>@<host>:<port>
+    Uses the redis-py asyncio client (TCP/TLS, not the Upstash REST API) —
+    fine to open per-invocation on Vercel; each cold start just opens a new
+    connection to your managed Redis instance.
+    """
+    def __init__(self):
+        import redis.asyncio as redis
+        self._redis = redis.from_url(
+            os.environ["REDIS_URL"],
+            decode_responses=True,
+            socket_connect_timeout=5,
+            socket_timeout=5,
+
+        )
+    async def _get(self, key: str) -> Optional[dict]:
+        raw = await self._redis.get(key)
+        return json.loads(raw) if raw is not None else None
+
+    async def _set(self, key: str, value: dict) -> None:
+        await self._redis.set(key, json.dumps(value))
+
+    async def get_run(self, run_id: str) -> Optional[dict]:
+        return await self._get(f"run:{run_id}")
+
+    async def save_run(self, run_id: str, state: dict) -> None:
+        await self._set(f"run:{run_id}", state)
+
+    async def receipt_seen(self, run_id: str, receipt_id: str) -> Optional[dict]:
+        return await self._get(f"receipt:{run_id}:{receipt_id}")
+
+    async def save_receipt(self, run_id: str, receipt_id: str, body: dict) -> None:
+        await self._set(f"receipt:{run_id}:{receipt_id}", body)
+
+
 class VercelKVStore(RunStore):
-    """Persistent store using Vercel KV (Upstash Redis REST API).
-    Set these env vars in your Vercel project (added automatically when you
-    attach a KV store to the project):
+    """Persistent store using the Upstash Redis REST API (Vercel KV /
+    Vercel Marketplace "KV" style integration). Set these env vars:
         KV_REST_API_URL
         KV_REST_API_TOKEN
-    No redis binary client needed — Upstash's REST API works over plain
-    HTTPS, which is what makes it usable from a stateless serverless function.
+    No redis binary client needed — the REST API works over plain HTTPS,
+    which is what makes it usable from a stateless serverless function.
     """
     def __init__(self):
         import httpx
@@ -95,6 +131,8 @@ class VercelKVStore(RunStore):
 
 
 def _build_store() -> RunStore:
+    if os.environ.get("REDIS_URL"):
+        return RedisUrlStore()
     if os.environ.get("KV_REST_API_URL") and os.environ.get("KV_REST_API_TOKEN"):
         return VercelKVStore()
     return InMemoryStore()  # local dev / testing only — does not survive across Vercel invocations
