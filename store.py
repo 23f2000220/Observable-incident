@@ -1,142 +1,162 @@
 """
-Storage abstraction.
+Builds the OTLP span tree required by the spec, from stored run state only.
+Never called with live objects / never triggers side effects — pure & replayable.
 
-IMPORTANT: Vercel Python functions are stateless between invocations and
-the filesystem is ephemeral/read-only outside /tmp. InMemoryStore below
-is only useful for local testing (uvicorn, single long-lived process).
-For an actual Vercel deployment, implement RedisStore or PostgresStore
-(e.g. Vercel KV, or Neon/Supabase Postgres with asyncpg) against this
-same interface and swap it in `main.py`.
+Span tree:
+  SERVER   POST /v2/incidents
+  └─ INTERNAL invoke_agent incident-response
+     ├─ CLIENT   chat incident-plan                 (exactly one)
+     ├─ INTERNAL execute_tool <toolName>             (one per logical action)
+     │  └─ CLIENT POST tool/<toolName>               (one per physical attempt)
+     ├─ INTERNAL incident.join                       (when diagnostics fan out)
+     └─ INTERNAL approval_gate                       (when approval is required)
 """
-from __future__ import annotations
-import asyncio
-import json
-import os
-from typing import Optional
+
+SPAN_KIND_INTERNAL = 1
+SPAN_KIND_SERVER = 2
+SPAN_KIND_CLIENT = 3
+
+STATUS_UNSET = 0
+STATUS_OK = 1
+STATUS_ERROR = 2
 
 
-class RunStore:
-    async def get_run(self, run_id: str) -> Optional[dict]:
-        raise NotImplementedError
-
-    async def save_run(self, run_id: str, state: dict) -> None:
-        raise NotImplementedError
-
-    async def receipt_seen(self, run_id: str, receipt_id: str) -> Optional[dict]:
-        """Returns the stored receipt body if this receiptId was already
-        processed for this run, else None."""
-        raise NotImplementedError
-
-    async def save_receipt(self, run_id: str, receipt_id: str, body: dict) -> None:
-        raise NotImplementedError
+def _attr(key: str, value):
+    if isinstance(value, bool):
+        v = {"boolValue": value}
+    elif isinstance(value, int):
+        v = {"intValue": value}
+    elif isinstance(value, float):
+        v = {"doubleValue": value}
+    else:
+        v = {"stringValue": str(value)}
+    return {"key": key, "value": v}
 
 
-class InMemoryStore(RunStore):
-    def __init__(self):
-        self._runs: dict[str, dict] = {}
-        self._receipts: dict[str, dict] = {}  # key: f"{run_id}:{receipt_id}"
-        self._lock = asyncio.Lock()
-
-    async def get_run(self, run_id: str) -> Optional[dict]:
-        return self._runs.get(run_id)
-
-    async def save_run(self, run_id: str, state: dict) -> None:
-        async with self._lock:
-            self._runs[run_id] = state
-
-    async def receipt_seen(self, run_id: str, receipt_id: str) -> Optional[dict]:
-        return self._receipts.get(f"{run_id}:{receipt_id}")
-
-    async def save_receipt(self, run_id: str, receipt_id: str, body: dict) -> None:
-        async with self._lock:
-            self._receipts[f"{run_id}:{receipt_id}"] = body
+def _span(*, trace_id, span_id, parent_span_id, name, kind,
+          attrs: dict, status_code: int = STATUS_UNSET,
+          links: list[dict] | None = None, trace_state: str | None = None):
+    span = {
+        "traceId": trace_id,
+        "spanId": span_id,
+        "parentSpanId": parent_span_id or "",
+        "name": name,
+        "kind": kind,
+        "attributes": [_attr(k, v) for k, v in attrs.items()],
+        "status": {"code": status_code},
+    }
+    if links:
+        span["links"] = links
+    if trace_state:
+        span["traceState"] = trace_state
+    return span
 
 
-class RedisUrlStore(RunStore):
-    """Persistent store using a standard Redis connection string.
-    Set REDIS_URL in your Vercel project env vars, e.g.:
-        rediss://default:<password>@<host>:<port>
-    Uses the redis-py asyncio client (TCP/TLS, not the Upstash REST API) —
-    fine to open per-invocation on Vercel; each cold start just opens a new
-    connection to your managed Redis instance.
-    """
-    def __init__(self):
-        import redis.asyncio as redis
-        self._redis = redis.from_url(
-            os.environ["REDIS_URL"],
-            decode_responses=True,
-            socket_connect_timeout=5,
-            socket_timeout=5,
+def build_otlp(state: dict) -> dict:
+    run_id = state["runId"]
+    marker = state["publicMarker"]
+    trace_id = state["traceId"]
+    base_attrs = {"ga5.run.id": run_id, "ga5.public.marker": marker}
 
-        )
-    async def _get(self, key: str) -> Optional[dict]:
-        raw = await self._redis.get(key)
-        return json.loads(raw) if raw is not None else None
+    spans = []
 
-    async def _set(self, key: str, value: dict) -> None:
-        await self._redis.set(key, json.dumps(value))
+    # SERVER root — continues an incoming traceparent's parent span when present,
+    # otherwise this is the root of a freshly started trace (parentSpanId "").
+    spans.append(_span(
+        trace_id=trace_id, span_id=state["serverSpanId"],
+        parent_span_id=state.get("incomingParentSpanId") or None,
+        name="POST /v2/incidents", kind=SPAN_KIND_SERVER,
+        attrs=base_attrs, trace_state=state.get("tracestate"),
+    ))
 
-    async def get_run(self, run_id: str) -> Optional[dict]:
-        return await self._get(f"run:{run_id}")
+    # INTERNAL invoke_agent
+    spans.append(_span(
+        trace_id=trace_id, span_id=state["agentSpanId"], parent_span_id=state["serverSpanId"],
+        name="invoke_agent incident-response", kind=SPAN_KIND_INTERNAL,
+        attrs=base_attrs,
+    ))
 
-    async def save_run(self, run_id: str, state: dict) -> None:
-        await self._set(f"run:{run_id}", state)
+    # CLIENT chat incident-plan (exactly one)
+    spans.append(_span(
+        trace_id=trace_id, span_id=state["chatSpanId"], parent_span_id=state["agentSpanId"],
+        name="chat incident-plan", kind=SPAN_KIND_CLIENT,
+        attrs={
+            **base_attrs,
+            "gen_ai.operation.name": "chat",
+            "gen_ai.request.model": state["modelName"],
+        },
+    ))
 
-    async def receipt_seen(self, run_id: str, receipt_id: str) -> Optional[dict]:
-        return await self._get(f"receipt:{run_id}:{receipt_id}")
+    diagnostic_action_spans = []
 
-    async def save_receipt(self, run_id: str, receipt_id: str, body: dict) -> None:
-        await self._set(f"receipt:{run_id}:{receipt_id}", body)
+    for action in state["actions"]:  # one entry per logical action (actionId)
+        execute_span_id = action["executeToolSpanId"]
+        spans.append(_span(
+            trace_id=trace_id, span_id=execute_span_id, parent_span_id=state["agentSpanId"],
+            name=f"execute_tool {action['toolName']}", kind=SPAN_KIND_INTERNAL,
+            attrs={
+                **base_attrs,
+                "ga5.action.id": action["actionId"],
+                "gen_ai.tool.name": action["toolName"],
+                "gen_ai.tool.call.id": action["callId"],
+                "gen_ai.operation.name": "execute_tool",
+            },
+        ))
 
+        if action["phase"] == "diagnostic":
+            diagnostic_action_spans.append(execute_span_id)
 
-class VercelKVStore(RunStore):
-    """Persistent store using the Upstash Redis REST API (Vercel KV /
-    Vercel Marketplace "KV" style integration). Set these env vars:
-        KV_REST_API_URL
-        KV_REST_API_TOKEN
-    No redis binary client needed — the REST API works over plain HTTPS,
-    which is what makes it usable from a stateless serverless function.
-    """
-    def __init__(self):
-        import httpx
-        base_url = os.environ["KV_REST_API_URL"]
-        token = os.environ["KV_REST_API_TOKEN"]
-        self._client = httpx.AsyncClient(
-            base_url=base_url,
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=8.0,
-        )
+        for att in action["attempts"]:  # one per physical attempt (1, 2, ...)
+            status_code = STATUS_UNSET
+            attrs = {
+                **base_attrs,
+                "ga5.action.id": action["actionId"],
+                "ga5.attempt": att["attempt"],
+                "ga5.receipt.id": att["receiptId"],
+                "ga5.receipt.nonce": att["receiptNonce"],
+                "http.request.method": "POST",
+                "http.request.resend_count": att["attempt"] - 1,
+            }
+            if att.get("errorType"):
+                attrs["error.type"] = str(att["errorType"])
+                status_code = STATUS_ERROR
+            elif att["httpStatus"] == 503:
+                attrs["error.type"] = "503"
+                status_code = STATUS_ERROR
+            else:
+                attrs["http.response.status_code"] = att["httpStatus"]
+                status_code = STATUS_UNSET  # UNSET or OK both fine on success
 
-    async def _get(self, key: str) -> Optional[dict]:
-        resp = await self._client.get(f"/get/{key}")
-        resp.raise_for_status()
-        result = resp.json().get("result")
-        return json.loads(result) if result is not None else None
+            spans.append(_span(
+                trace_id=trace_id, span_id=att["clientSpanId"], parent_span_id=execute_span_id,
+                name=f"POST tool/{action['toolName']}", kind=SPAN_KIND_CLIENT,
+                attrs=attrs, status_code=status_code,
+            ))
 
-    async def _set(self, key: str, value: dict) -> None:
-        resp = await self._client.post(f"/set/{key}", content=json.dumps(value))
-        resp.raise_for_status()
+    # INTERNAL incident.join (only when diagnostics fanned out, i.e. >1 diagnostic action)
+    if len(diagnostic_action_spans) > 1:
+        links = [{"traceId": trace_id, "spanId": sid} for sid in diagnostic_action_spans]
+        spans.append(_span(
+            trace_id=trace_id, span_id=state["joinSpanId"], parent_span_id=state["agentSpanId"],
+            name="incident.join", kind=SPAN_KIND_INTERNAL,
+            attrs=base_attrs, links=links,
+        ))
 
-    async def get_run(self, run_id: str) -> Optional[dict]:
-        return await self._get(f"run:{run_id}")
+    # INTERNAL approval_gate (only when approval was required)
+    if state.get("approval"):
+        appr = state["approval"]
+        spans.append(_span(
+            trace_id=trace_id, span_id=state["approvalGateSpanId"], parent_span_id=state["agentSpanId"],
+            name="approval_gate", kind=SPAN_KIND_INTERNAL,
+            attrs={
+                **base_attrs,
+                "ga5.approval.id": appr["approvalId"],
+                "ga5.approval.receipt.nonce": appr.get("decisionNonce", ""),
+            },
+        ))
 
-    async def save_run(self, run_id: str, state: dict) -> None:
-        await self._set(f"run:{run_id}", state)
-
-    async def receipt_seen(self, run_id: str, receipt_id: str) -> Optional[dict]:
-        return await self._get(f"receipt:{run_id}:{receipt_id}")
-
-    async def save_receipt(self, run_id: str, receipt_id: str, body: dict) -> None:
-        await self._set(f"receipt:{run_id}:{receipt_id}", body)
-
-
-def _build_store() -> RunStore:
-    if os.environ.get("REDIS_URL"):
-        return RedisUrlStore()
-    if os.environ.get("KV_REST_API_URL") and os.environ.get("KV_REST_API_TOKEN"):
-        return VercelKVStore()
-    return InMemoryStore()  # local dev / testing only — does not survive across Vercel invocations
-
-
-# Singleton used by main.py
-store: RunStore = _build_store()
+    return {
+        "resourceSpans": [{
+            "scopeSpans": [{"spans": spans}]
+        }]
+    }
