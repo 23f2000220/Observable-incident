@@ -8,23 +8,19 @@ proxy via env vars:
     OPENAI_API_KEY   - required
     OPENAI_BASE_URL  - optional, defaults to https://api.openai.com/v1
     LLM_MODEL        - optional, defaults to "gpt-4o-mini"
+
+IMPORTANT (serverless): we deliberately do NOT cache the client/HTTP
+connection pool at module level. On Vercel, a function instance can be
+frozen between invocations; a pooled TLS connection that looks alive
+to httpx can have been silently closed server-side while frozen, and
+reusing it on the next request raises exactly:
+    httpx.ConnectError: [SSL: UNEXPECTED_EOF_WHILE_READING] ...
+Building a fresh client (and closing it) per call costs a bit of extra
+connection-setup latency, but avoids that class of failure entirely.
 """
 import json
 import os
 from openai import AsyncOpenAI
-
-_client: AsyncOpenAI | None = None
-
-
-def get_client() -> AsyncOpenAI:
-    global _client
-    if _client is None:
-        _client = AsyncOpenAI(
-            api_key=os.environ["OPENAI_API_KEY"],
-            base_url=os.environ.get("OPENAI_BASE_URL"),  # None -> official API
-        )
-    return _client
-
 
 MODEL_NAME = os.environ.get("LLM_MODEL", "gpt-4o-mini")
 
@@ -75,15 +71,19 @@ async def diagnose(incident: dict, tool_catalog: list[dict], max_diagnostics: in
     }
     # NOTE: never include the `sensitive` object here.
 
-    resp = await get_client().chat.completions.create(
-        model=MODEL_NAME,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": json.dumps(user_payload)},
-        ],
-        response_format={"type": "json_object"},
-        temperature=0,
-    )
+    async with AsyncOpenAI(
+        api_key=os.environ["OPENAI_API_KEY"],
+        base_url=os.environ.get("OPENAI_BASE_URL"),  # None -> official API
+    ) as client:
+        resp = await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps(user_payload)},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0,
+        )
     raw = resp.choices[0].message.content
     data = json.loads(raw)
 
